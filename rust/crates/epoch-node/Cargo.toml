@@ -1,0 +1,10 @@
+[package]
+name = "epoch-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+epochcore = { path = "../epochcore" }
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"

@@ -1,0 +1,9 @@
+[package]
+name = "epoch-wallet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+epochcore = { path = "../epochcore" }
+clap = { version = "4", features = ["derive"] }

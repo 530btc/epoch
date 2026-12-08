@@ -21,12 +21,14 @@ epoch/
 ├── whitepaper/     The whitepaper (EPOCH-whitepaper.md)
 ├── docs/           Frozen design decisions (design.md), implementation notes
 │                   (implementation.md), public-testnet guide (public-testnet.md)
-├── node/           Node CLI (epoch-node)
-├── miner/          Miner CLI (epoch-miner)
-├── wallet/         Wallet CLI (epoch-wallet)
-├── src/            Reference implementation (epochcore: chain, model puzzle,
+├── node/           Node CLI, Python reference (epoch-node)
+├── miner/          Miner CLI, Python reference (epoch-miner)
+├── wallet/         Wallet CLI, Python reference (epoch-wallet)
+├── src/            Python reference implementation (epochcore: chain, model puzzle,
 │                   ML-DSA crypto, P2P, RPC, wallet)
-└── tests/          Test suites
+├── tests/          Python test suites
+└── rust/           Rust implementation (production path): same rules, same
+                    test vectors, verified against the Python chains
 ```
 
 ## Status
@@ -35,6 +37,10 @@ epoch/
 - Node, miner, wallet: Python reference implementation, working. Local testnet
   verified: single-node mining, two-node sync and reorg, live spends on one
   node and across two synced nodes, test suite 92/92 passing.
+- Rust implementation (`rust/`): same rules, ported to Rust for production.
+  Verified against the Python chains (both testnets replay block-for-block)
+  and its own suite (51/51 lib, 92/92 chain checks, 10/10 crypto/wallet,
+  14/14 model/miner). See `rust/README.md`.
 - This is a **reference implementation proving the rules**, not production
   performance. A Rust/Go rewrite and a security audit are planned before any
   mainnet. Do not treat this code as production-safe.

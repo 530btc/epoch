@@ -1,0 +1,12 @@
+[package]
+name = "epoch-miner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+epochcore = { path = "../epochcore" }
+clap = { version = "4", features = ["derive"] }
+# Ctrl-C handling (same crate the workspace already uses for epoch-node;
+# required by the M3b task: Ctrl-C prints a stop line and exits 0).
+ctrlc = "3"
