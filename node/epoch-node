@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""EPOCH node CLI (testnet reference implementation).
+
+Usage:
+  epoch-node [--datadir DIR] [--port 19333] [--rpc-port 19332]
+             [--peers host:port,...] [--mine-to <address>]
+
+The built-in miner is OFF by default. If --mine-to is given, the node
+mines in-process using epochcore.miner logic (imported, not duplicated
+here). If epochcore.miner is absent or exposes no known entry point,
+the node logs a warning and keeps running without mining -- mining is
+then done by the separate epoch-miner program against the local RPC.
+"""
+
+import argparse
+import inspect
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+
+# --- sys.path bootstrap: ../src relative to this script -------------------
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+_PROJECT_DIR = os.path.dirname(_SCRIPT_DIR)
+_SRC_DIR = os.path.join(_PROJECT_DIR, "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+# --- venv bootstrap: pqcrypto is only installed in the project venv ------
+try:
+    import pqcrypto  # noqa: F401
+except ImportError:
+    # The venv's python is a symlink to the system interpreter, so the
+    # binary path alone cannot tell them apart (realpath is identical);
+    # sys.prefix is what differs (venv dir vs /usr).
+    _venv_dir = os.path.join(_PROJECT_DIR, ".venv")
+    _venv_python = os.path.join(_venv_dir, "bin", "python")
+    _already_venv = os.path.realpath(sys.prefix) == os.path.realpath(_venv_dir)
+    if os.path.isfile(_venv_python) and not _already_venv:
+        os.execv(_venv_python, [_venv_python, os.path.realpath(__file__)] + sys.argv[1:])
+    raise
+
+from epochcore import params as epoch_params  # noqa: E402
+from epochcore.chain import ChainState  # noqa: E402
+from epochcore.net import P2PNode  # noqa: E402
+from epochcore.rpc import RPCServer  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("epoch-node")
+
+
+def start_in_process_miner(chain, address, stop_event, p2p_node=None, rpc_url=None):
+    """Mine in-process via epochcore.miner (parallel worker).
+
+    Primary path: loop getblocktemplate -> miner.mine_block(template,
+    model, address, stop_event) -> chain.add_block (+ P2P broadcast).
+    That uses the miner module's own mining logic; this file only
+    drives the loop, it does not reimplement nonce iteration or PoW.
+    Fallbacks (if mine_block is absent): mine_forever(rpc_url, address)
+    in a thread, or a mine/mine_loop/run_miner/Miner entry point if the
+    miner module ever exposes one. Returns the thread, or None.
+    """
+    try:
+        import epochcore.miner as miner_mod
+    except Exception as exc:
+        log.warning("in-process miner unavailable (epochcore.miner not importable: %s)", exc)
+        return None
+
+    mine_block = getattr(miner_mod, "mine_block", None)
+    if callable(mine_block):
+        def _run():
+            while not stop_event.is_set():
+                try:
+                    template = chain.getblocktemplate(address)
+                    model = chain.model_for_height(template["height"])
+                    block = mine_block(template, model, address, stop_event=stop_event)
+                except Exception as exc:
+                    log.warning("in-process miner iteration failed: %s", exc)
+                    stop_event.wait(1.0)
+                    continue
+                if block is None:
+                    continue
+                ok, err = chain.add_block(block)
+                if ok:
+                    log.info("mined block height=%d nonce=%d", block["height"], block["nonce"])
+                    if p2p_node is not None:
+                        p2p_node.broadcast_block(block)
+                else:
+                    # Tip moved while mining (another block arrived);
+                    # just loop and mine on the new tip.
+                    log.info("mined block rejected (%s); re-mining on new tip", err)
+
+        t = threading.Thread(target=_run, daemon=True, name="in-process-miner")
+        t.start()
+        return t
+
+    # Fallbacks for a miner module without mine_block.
+    mine_forever = getattr(miner_mod, "mine_forever", None)
+    if callable(mine_forever) and rpc_url:
+        t = threading.Thread(target=lambda: mine_forever(rpc_url, address),
+                             daemon=True, name="in-process-miner")
+        t.start()
+        return t
+    for name in ("mine", "mine_loop", "run_miner", "run"):
+        fn = getattr(miner_mod, name, None)
+        if callable(fn):
+            def _run2(fn=fn):
+                try:
+                    sig = inspect.signature(fn)
+                    n_params = len([p for p in sig.parameters.values()
+                                    if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)])
+                    if n_params >= 3:
+                        fn(chain, address, stop_event)
+                    elif n_params == 2:
+                        fn(chain, address)
+                    else:
+                        fn(chain)
+                except Exception as exc:
+                    log.warning("in-process miner exited with error: %s", exc)
+            t = threading.Thread(target=_run2, daemon=True, name="in-process-miner")
+            t.start()
+            return t
+    miner_cls = getattr(miner_mod, "Miner", None)
+    if miner_cls is not None:
+        try:
+            miner = miner_cls(chain, address)
+            run = getattr(miner, "run", None)
+            if callable(run):
+                t = threading.Thread(target=run, daemon=True, name="in-process-miner")
+                t.start()
+                return t
+        except Exception as exc:
+            log.warning("could not construct epochcore.miner.Miner: %s", exc)
+    log.warning("epochcore.miner has no usable entry point (mine_block/mine_forever/mine/Miner); "
+                "node will run without in-process mining")
+    return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="EPOCH node (testnet)")
+    ap.add_argument("--datadir", default=os.path.expanduser("~/.epoch-testnet"),
+                    help="chain data directory (blocks.jsonl lives here)")
+    ap.add_argument("--port", type=int, default=epoch_params.TESTNET.p2p_port,
+                    help="P2P port (default 19333)")
+    ap.add_argument("--rpc-port", type=int, default=epoch_params.TESTNET.rpc_port,
+                    help="local JSON-RPC port on 127.0.0.1 (default 19332)")
+    ap.add_argument("--peers", default="",
+                    help="comma-separated initial peers host:port,...")
+    ap.add_argument("--mine-to", default=None,
+                    help="if given, mine in-process paying coinbase to this address")
+    args = ap.parse_args(argv)
+
+    peers = [p.strip() for p in args.peers.split(",") if p.strip()]
+    chain = ChainState(epoch_params.TESTNET, datadir=args.datadir)
+    if args.mine_to:
+        chain.default_miner_address = args.mine_to
+    p2p = P2PNode(chain, host="0.0.0.0", port=args.port, peers=peers)
+    rpc = RPCServer(chain, p2p_node=p2p, host="127.0.0.1", port=args.rpc_port)
+
+    stop_event = threading.Event()
+
+    def _shutdown(signum, _frame):
+        log.info("signal %s received, shutting down", signum)
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    p2p.start()
+    rpc.start()
+    log.info("EPOCH testnet node started: height=%d tip=%s p2p=:%d rpc=127.0.0.1:%d datadir=%s",
+             chain.height, chain.tip_hash, args.port, args.rpc_port, args.datadir)
+    miner_thread = None
+    if args.mine_to:
+        miner_thread = start_in_process_miner(
+            chain, args.mine_to, stop_event, p2p_node=p2p,
+            rpc_url=f"http://127.0.0.1:{args.rpc_port}")
+        if miner_thread is not None:
+            log.info("in-process miner started, paying to %s", args.mine_to)
+        else:
+            log.warning("in-process miner NOT running; use the separate epoch-miner program")
+
+    try:
+        while not stop_event.is_set():
+            time.sleep(0.5)
+    finally:
+        log.info("stopping node (height=%d)", chain.height)
+        rpc.stop()
+        p2p.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

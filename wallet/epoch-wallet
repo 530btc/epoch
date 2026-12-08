@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""epoch-wallet — EPOCH testnet command-line wallet.
+
+Usage:
+    epoch-wallet new [--datadir DIR]
+    epoch-wallet address [--datadir DIR]
+    epoch-wallet balance <address> [--rpc-url URL]
+    epoch-wallet send --to <address> --amount <EPOCH> [--datadir DIR] [--rpc-url URL]
+
+Amounts are given in EPOCH (decimal) and converted to integer uEPOCH
+(1 EPOCH = 10^8 uEPOCH). Non-positive amounts and amounts that are not a
+whole number of uEPOCH are rejected.
+
+Default datadir: ~/.epoch   Default RPC URL: http://127.0.0.1:19332
+Keystore: <datadir>/wallet.json (mode 0600, plaintext secret key — testnet
+only; protect the file, never share it).
+
+Bootstrap note: pqcrypto lives in the project venv (~/workspace/epoch/.venv).
+If this script is run with a Python that cannot import it, it re-execs
+itself under the venv Python next to this script (../.venv/bin/python).
+"""
+
+import os
+import sys
+
+# --- sys.path bootstrap: ../src relative to this script -------------------
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+_PROJECT_DIR = os.path.dirname(_SCRIPT_DIR)
+_SRC_DIR = os.path.join(_PROJECT_DIR, "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+# --- venv bootstrap: pqcrypto is only installed in the project venv ------
+try:
+    import pqcrypto  # noqa: F401
+except ImportError:
+    # The venv's python is a symlink to the system interpreter, so the
+    # binary path alone cannot tell them apart (realpath is identical);
+    # sys.prefix is what differs (venv dir vs /usr).
+    _venv_dir = os.path.join(_PROJECT_DIR, ".venv")
+    _venv_python = os.path.join(_venv_dir, "bin", "python")
+    _already_venv = os.path.realpath(sys.prefix) == os.path.realpath(_venv_dir)
+    if os.path.isfile(_venv_python) and not _already_venv:
+        os.execv(_venv_python, [_venv_python, os.path.realpath(__file__)] + sys.argv[1:])
+    raise
+
+import argparse
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from epochcore.crypto import address_from_pubkey
+from epochcore.wallet import (
+    DEFAULT_DATADIR,
+    DEFAULT_RPC_URL,
+    build_tx,
+    compute_txid,
+    get_balance,
+    load_wallet,
+    new_wallet,
+    send_tx,
+    validate_address,
+)
+
+UEPOCH_PER_EPOCH = 100_000_000
+
+
+def parse_amount_epoch(text: str) -> int:
+    """Parse an EPOCH decimal amount into integer uEPOCH.
+
+    Raises ValueError on a non-numeric, non-positive, or fractional-uEPOCH
+    amount (e.g. 0.000000001 EPOCH = 0.1 uEPOCH is not representable).
+    """
+    try:
+        amount = Decimal(text)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"invalid amount {text!r}: not a decimal number") from exc
+    if amount.is_nan() or amount.is_infinite():
+        raise ValueError(f"invalid amount {text!r}: not a finite number")
+    if amount <= 0:
+        raise ValueError(f"invalid amount {text!r}: must be positive")
+    uepoch = amount * UEPOCH_PER_EPOCH
+    if uepoch != uepoch.to_integral_value():
+        raise ValueError(
+            f"invalid amount {text!r}: not a whole number of uEPOCH "
+            f"(1 EPOCH = {UEPOCH_PER_EPOCH} uEPOCH)"
+        )
+    return int(uepoch)
+
+
+def cmd_new(args) -> int:
+    try:
+        wallet = new_wallet(args.datadir)
+    except FileExistsError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Created new testnet wallet in {args.datadir}")
+    print(f"Address: {wallet['address']}")
+    print("Keep the keystore file private — it holds the secret key in plaintext.")
+    return 0
+
+
+def cmd_address(args) -> int:
+    try:
+        wallet = load_wallet(args.datadir)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(wallet["address"])
+    return 0
+
+
+def cmd_balance(args) -> int:
+    if not validate_address(args.address):
+        print(f"error: invalid EPOCH address: {args.address!r}", file=sys.stderr)
+        return 1
+    try:
+        balance = get_balance(args.rpc_url, args.address)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"{balance} uEPOCH ({Decimal(balance) / UEPOCH_PER_EPOCH} EPOCH)")
+    return 0
+
+
+def cmd_send(args) -> int:
+    try:
+        amount_u = parse_amount_epoch(args.amount)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not validate_address(args.to):
+        print(f"error: invalid recipient address: {args.to!r}", file=sys.stderr)
+        return 1
+    try:
+        wallet = load_wallet(args.datadir)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if wallet["address"] == args.to:
+        print("error: sending to your own address is a no-op", file=sys.stderr)
+        return 1
+    try:
+        tx = build_tx(
+            args.rpc_url,
+            wallet["address"],
+            args.to,
+            amount_u,
+            wallet["seckey"],
+            wallet["pubkey"],
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"error: cannot build transaction: {exc}", file=sys.stderr)
+        return 1
+    txid = compute_txid(tx)
+    print(f"Transaction {txid}:")
+    print(f"  {amount_u} uEPOCH ({args.amount} EPOCH) -> {args.to}")
+    try:
+        result = send_tx(args.rpc_url, tx)
+    except (ValueError, RuntimeError) as exc:
+        print(f"error: node rejected transaction: {exc}", file=sys.stderr)
+        return 1
+    print(f"Submitted. Node returned: {result}")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="epoch-wallet",
+        description="EPOCH testnet wallet (ML-DSA keys, see docs/implementation.md).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_new = sub.add_parser("new", help="create a new wallet in --datadir")
+    p_new.add_argument("--datadir", default=str(DEFAULT_DATADIR))
+    p_new.set_defaults(func=cmd_new)
+
+    p_addr = sub.add_parser("address", help="print this wallet's address")
+    p_addr.add_argument("--datadir", default=str(DEFAULT_DATADIR))
+    p_addr.set_defaults(func=cmd_address)
+
+    p_bal = sub.add_parser("balance", help="show an address balance via RPC")
+    p_bal.add_argument("address")
+    p_bal.add_argument("--rpc-url", default=DEFAULT_RPC_URL)
+    p_bal.set_defaults(func=cmd_balance)
+
+    p_send = sub.add_parser("send", help="send EPOCH to an address")
+    p_send.add_argument("--to", required=True)
+    p_send.add_argument("--amount", required=True,
+                        help="amount in EPOCH (decimal, e.g. 1.5)")
+    p_send.add_argument("--datadir", default=str(DEFAULT_DATADIR))
+    p_send.add_argument("--rpc-url", default=DEFAULT_RPC_URL)
+    p_send.set_defaults(func=cmd_send)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
